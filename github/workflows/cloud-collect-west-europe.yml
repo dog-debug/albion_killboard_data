@@ -1,0 +1,77 @@
+name: Cloud collect Americas and Europe
+
+on:
+  schedule:
+    - cron: '3,53 * * * *'
+  workflow_dispatch:
+    inputs:
+      duration_seconds:
+        description: Override duration for a controlled test; leave empty in production
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        region: [americas, europe]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+      - run: dart pub get
+      - name: Start date-stamped raw collection
+        id: collect
+        env:
+          REGION: ${{ matrix.region }}
+          REQUESTED_SECONDS: ${{ github.event.inputs.duration_seconds }}
+        run: |
+          set -euo pipefail
+          started="$(date -u +%Y-%m-%dT%H-%M-%SZ)"
+          day="$(date -u +%Y-%m-%d)"
+          duration="${REQUESTED_SECONDS:-3420}"
+          mkdir -p data/raw
+          dart run .github/cloud-archive/bin/collect.dart \
+            --region "$REGION" \
+            --duration-seconds "$duration" \
+            --poll-interval-seconds 15 \
+            --output data/raw | tee "data/raw/$REGION-$started-summary.json"
+          echo "started=$started" >> "$GITHUB_OUTPUT"
+          echo "day=$day" >> "$GITHUB_OUTPUT"
+      - name: Verify and publish immutable raw shard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REGION: ${{ matrix.region }}
+          STARTED: ${{ steps.collect.outputs.started }}
+          RAW_DAY: ${{ steps.collect.outputs.day }}
+        run: |
+          set -euo pipefail
+          manifest_count="$(find data/raw -name manifest.json | wc -l)"
+          test "$manifest_count" -eq 1
+          asset="raw-${REGION}-${STARTED}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.tar.gz"
+          tar -czf "$asset" data/raw
+          tag="cloud-raw-$RAW_DAY"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" \
+              --title "Albion cloud raw archive $RAW_DAY" \
+              --notes "Immutable overlapping Gameinfo shards. Process only after checksum verification." \
+              --prerelease || true
+          fi
+          for attempt in 1 2 3 4 5; do
+            gh release view "$tag" >/dev/null 2>&1 && break
+            sleep 2
+          done
+          gh release view "$tag" >/dev/null
+          gh release upload "$tag" "$asset" --clobber

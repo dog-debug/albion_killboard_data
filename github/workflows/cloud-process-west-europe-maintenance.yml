@@ -1,0 +1,89 @@
+name: Process Americas and Europe after maintenance
+
+on:
+  schedule:
+    - cron: '15 11 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  process:
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        region: [americas, europe]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+      - run: dart pub get
+      - name: Download overlapping raw windows
+        id: window
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REGION: ${{ matrix.region }}
+        run: |
+          set -euo pipefail
+          reset_to="$(date -u +%Y-%m-%dT10:00:00Z)"
+          reset_from="$(date -u -d "$reset_to - 1 day" +%Y-%m-%dT%H:%M:%SZ)"
+          mkdir -p "downloads/$REGION" data/raw
+          : > "downloads/$REGION/consumed-assets.txt"
+          for ago in 0 1 2 3; do
+            day="$(date -u -d "$reset_to - $ago days" +%Y-%m-%d)"
+            gh release download "cloud-raw-$day" \
+              --pattern "raw-${REGION}-*.tar.gz" \
+              --dir "downloads/$REGION" \
+              --clobber || true
+          done
+          while IFS= read -r archive; do
+            tar -xzf "$archive" -C .
+            basename "$archive" >> "downloads/$REGION/consumed-assets.txt"
+          done < <(find "downloads/$REGION" -name "raw-${REGION}-*.tar.gz" -type f | sort)
+          test -s "downloads/$REGION/consumed-assets.txt"
+          echo "reset_from=$reset_from" >> "$GITHUB_OUTPUT"
+          echo "reset_to=$reset_to" >> "$GITHUB_OUTPUT"
+          echo "window=$(date -u -d "$reset_to" +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+      - name: Process and verify regional archive
+        env:
+          REGION: ${{ matrix.region }}
+          RESET_FROM: ${{ steps.window.outputs.reset_from }}
+          RESET_TO: ${{ steps.window.outputs.reset_to }}
+        run: |
+          set -euo pipefail
+          output="data/processed/$REGION"
+          dart run .github/cloud-archive/bin/process.dart \
+            --region "$REGION" \
+            --from "$RESET_FROM" \
+            --to "$RESET_TO" \
+            --input data/raw \
+            --output "$output"
+          dart run .github/cloud-archive/bin/verify.dart "$output"
+      - name: Publish processed release, then clean expired raw inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REGION: ${{ matrix.region }}
+          WINDOW: ${{ steps.window.outputs.window }}
+        run: |
+          set -euo pipefail
+          output="data/processed/$REGION"
+          asset="processed-${REGION}-${WINDOW}-10utc.tar.gz"
+          tar -czf "$asset" -C "$output" .
+          tag="cloud-processed-${WINDOW}-${REGION}"
+          gh release view "$tag" >/dev/null 2>&1 || \
+            gh release create "$tag" \
+              --title "Albion processed archive $REGION $WINDOW" \
+              --notes "Verified SQLite and JSON reports for the completed 10:00 UTC maintenance window."
+          gh release upload "$tag" "$asset" --clobber
+          bash .github/cloud-archive/tool/cleanup_raw_assets.sh \
+            "$REGION" "downloads/$REGION/consumed-assets.txt" 48

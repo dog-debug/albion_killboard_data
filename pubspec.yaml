@@ -1,0 +1,16 @@
+name: albion_killboard
+description: Standalone GitHub Actions Albion Online combat archive service.
+publish_to: none
+version: 1.0.0
+
+environment:
+  sdk: ^3.8.1
+
+dependencies:
+  crypto: ^3.0.8
+  dio: ^5.11.1
+  path: ^1.9.1
+  sqflite_common_ffi: ^2.3.6
+
+dev_dependencies:
+  lints: ^5.1.1

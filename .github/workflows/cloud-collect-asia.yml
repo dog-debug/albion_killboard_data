@@ -87,7 +87,7 @@ jobs:
           gh release view "$tag" >/dev/null
           gh release upload "$tag" "$asset" --clobber
           summary="$(find data/raw -name manifest.json -print -quit)"
-          jq -e '.rate_limits == 0 and .failures == 0 and .files|length > 0' "$summary" >/dev/null
+          jq -e '(.rate_limits == 0) and (.failures == 0) and (.complete == true) and ((.files | length) > 0)' "$summary" >/dev/null
           final_interval="$(jq -r '.final_poll_interval_seconds // 15' "$summary")"
           printf '{"region":"%s","final_interval_seconds":%s,"updated_at":"%s"}\n' \
             "$REGION" "$final_interval" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \

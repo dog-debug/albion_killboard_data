@@ -247,17 +247,39 @@ class CloudArchiveProcessor {
       if (files is! List || files.isEmpty) {
         continue;
       }
-      final pollTimes = (manifest['successful_poll_times'] as List?)
+      var legacyManifest = false;
+      var pollTimes = (manifest['successful_poll_times'] as List?)
           ?.map((value) => DateTime.tryParse('$value')?.toUtc())
           .whereType<DateTime>()
           .toList();
       if (pollTimes == null || pollTimes.isEmpty) {
-        throw StateError(
-          'Raw manifest lacks successful poll times: ${manifestFile.path}',
-        );
+        final legacyStarted = DateTime.tryParse(
+          '${manifest['started_at']}',
+        )?.toUtc();
+        final legacyEnded = DateTime.tryParse(
+          '${manifest['ended_at']}',
+        )?.toUtc();
+        final legacyComplete =
+            (manifest['rate_limits'] as num?)?.toInt() == 0 &&
+            (manifest['failures'] as num?)?.toInt() == 0;
+        if (!legacyComplete ||
+            legacyStarted == null ||
+            legacyEnded == null ||
+            !legacyEnded.isAfter(legacyStarted)) {
+          throw StateError(
+            'Legacy raw manifest cannot prove successful coverage: '
+            '${manifestFile.path}',
+          );
+        }
+        legacyManifest = true;
+        pollTimes = [legacyStarted, legacyEnded];
       }
       pollTimes.sort();
-      for (var index = 1; index < pollTimes.length; index++) {
+      for (
+        var index = 1;
+        !legacyManifest && index < pollTimes.length;
+        index++
+      ) {
         if (pollTimes[index].difference(pollTimes[index - 1]) >
             const Duration(minutes: 3)) {
           throw StateError(
@@ -276,12 +298,18 @@ class CloudArchiveProcessor {
           !intervalTo.isAfter(intervalFrom)) {
         throw StateError('Invalid raw manifest interval: ${manifestFile.path}');
       }
-      intervals.add((
-        from: pollTimes.first.isBefore(intervalFrom)
-            ? pollTimes.first
-            : intervalFrom,
-        to: pollTimes.last.isAfter(intervalTo) ? pollTimes.last : intervalTo,
-      ));
+      intervals.add(
+        legacyManifest
+            ? (from: intervalFrom, to: intervalTo)
+            : (
+                from: pollTimes.first.isBefore(intervalFrom)
+                    ? pollTimes.first
+                    : intervalFrom,
+                to: pollTimes.last.isAfter(intervalTo)
+                    ? pollTimes.last
+                    : intervalTo,
+              ),
+      );
       for (final value in files) {
         if (value is! Map) continue;
         final shard = File(

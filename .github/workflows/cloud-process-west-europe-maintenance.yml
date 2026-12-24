@@ -24,9 +24,10 @@ jobs:
     timeout-minutes: 70
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 4
       matrix:
         region: [americas, europe]
+        window_offset: [0, 1]
     steps:
       - uses: actions/checkout@v4
       - uses: dart-lang/setup-dart@v1
@@ -39,22 +40,40 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REGION: ${{ matrix.region }}
           REQUESTED_RESET: ${{ github.event.inputs.reset_at }}
+          WINDOW_OFFSET: ${{ matrix.window_offset }}
         run: |
           set -euo pipefail
+          if [ -n "$REQUESTED_RESET" ] && [ "$WINDOW_OFFSET" -gt 0 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ -n "$REQUESTED_RESET" ]; then
             reset_to="$(date -u -d "$REQUESTED_RESET" +%Y-%m-%dT%H:%M:%SZ)"
           else
             reset_to="$(date -u +%Y-%m-%dT10:00:00Z)"
+          fi
+          if [ "$REQUESTED_RESET" = "" ] && [ "$WINDOW_OFFSET" -gt 0 ]; then
+            reset_to="$(date -u -d "$reset_to - $WINDOW_OFFSET days" +%Y-%m-%dT%H:%M:%SZ)"
           fi
           reset_from="$(date -u -d "$reset_to - 1 day" +%Y-%m-%dT%H:%M:%SZ)"
           mkdir -p "downloads/$REGION" data/raw
           : > "downloads/$REGION/consumed-assets.txt"
           for ago in 0 1; do
             day="$(date -u -d "$reset_to - $ago days" +%Y-%m-%d)"
-            gh release download "cloud-raw-$day" \
-              --pattern "raw-${REGION}-*.tar.gz" \
-              --dir "downloads/$REGION" \
-              --clobber || true
+            downloaded=false
+            for attempt in 1 2 3; do
+              if gh release download "cloud-raw-$day" \
+                --pattern "raw-${REGION}-*.tar.gz" \
+                --dir "downloads/$REGION" \
+                --clobber; then
+                downloaded=true
+                break
+              fi
+              sleep $((attempt * 2))
+            done
+            if [ "$downloaded" != "true" ]; then
+              echo "Raw release unavailable: cloud-raw-$day for $REGION"
+            fi
           done
           while IFS= read -r archive; do
             tar -xzf "$archive" -C .
@@ -65,7 +84,9 @@ jobs:
           echo "reset_to=$reset_to" >> "$GITHUB_OUTPUT"
           echo "window=$(date -u -d "$reset_to" +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
           echo "manual=${REQUESTED_RESET:+true}" >> "$GITHUB_OUTPUT"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
       - name: Process and verify regional archive
+        if: steps.window.outputs.skip != 'true'
         env:
           REGION: ${{ matrix.region }}
           RESET_FROM: ${{ steps.window.outputs.reset_from }}
@@ -81,6 +102,7 @@ jobs:
             --output "$output"
           dart run .github/cloud-archive/bin/verify.dart "$output"
       - name: Publish processed release, then clean expired raw inputs
+        if: steps.window.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REGION: ${{ matrix.region }}

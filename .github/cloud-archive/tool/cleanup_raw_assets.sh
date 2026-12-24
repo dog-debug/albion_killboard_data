@@ -16,8 +16,16 @@ while IFS= read -r path; do
     [[ -n "$asset_id" ]] || continue
     if [[ "$created_at" < "$cutoff" ]]; then
       echo "Deleting verified raw asset $name ($created_at)"
-      gh api --method DELETE \
-        "/repos/$repository/releases/assets/$asset_id"
+      if ! gh api --method DELETE \
+        "/repos/$repository/releases/assets/$asset_id"; then
+        if gh api \
+          "/repos/$repository/releases/assets/$asset_id" \
+          >/dev/null 2>&1; then
+          echo "Failed to delete existing raw asset $name" >&2
+          exit 1
+        fi
+        echo "Raw asset $name was already deleted by a parallel recovery job"
+      fi
     else
       echo "Keeping $name until two reset windows have passed"
     fi
